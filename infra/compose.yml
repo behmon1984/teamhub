@@ -1,0 +1,276 @@
+name: teamhub
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: teamhub
+      POSTGRES_DB: teamhub
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [internal]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U teamhub -d teamhub"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  api:
+    build:
+      context: ../backend
+    image: teamhub-api:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TEAMHUB_ENV: production
+      TEAMHUB_OTP_PROVIDER: finnotech
+      # Reverse proxies in front of the API that append to X-Forwarded-For; set it to match yours.
+      TEAMHUB_TRUSTED_PROXY_HOPS: ${TEAMHUB_TRUSTED_PROXY_HOPS:-1}
+      TEAMHUB_DATABASE_URL_FILE: /run/secrets/database_url
+      TEAMHUB_JWT_SIGNING_KEY_FILE: /run/secrets/jwt_signing_key
+      TEAMHUB_MASTER_KEY_FILE: /run/secrets/master_key
+      TEAMHUB_RESEND_API_KEY_FILE: /run/secrets/resend_api_key
+      # Web Push; also set TEAMHUB_VAPID_SUBJECT (mailto:/https URL) and TEAMHUB_EMAIL_FROM in
+      # infra/.env (email is skipped while EMAIL_FROM is unset).
+      TEAMHUB_VAPID_PRIVATE_KEY_FILE: /run/secrets/vapid_private_key
+      TEAMHUB_VAPID_PUBLIC_KEY_FILE: /run/secrets/vapid_public_key
+      TEAMHUB_FINNOTECH_CLIENT_ID_FILE: /run/secrets/finnotech_client_id
+      TEAMHUB_FINNOTECH_CLIENT_SECRET_FILE: /run/secrets/finnotech_client_secret
+      TEAMHUB_FINNOTECH_NID_FILE: /run/secrets/finnotech_nid
+      # Same secret the stt-worker sends as X-Worker-Token.
+      TEAMHUB_STT_WORKER_TOKEN_FILE: /run/secrets/stt_worker_token
+      # Browser origins allowed to call the API (Flutter web); empty = CORS off.
+      TEAMHUB_CORS_ALLOW_ORIGINS: ${TEAMHUB_CORS_ALLOW_ORIGINS:-}
+    secrets:
+      - database_url
+      - jwt_signing_key
+      - master_key
+      - resend_api_key
+      - vapid_private_key
+      - vapid_public_key
+      - finnotech_client_id
+      - finnotech_client_secret
+      - finnotech_nid
+      - stt_worker_token
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      # Uploaded attachments and voice notes (TEAMHUB_MEDIA_DIR); the rest stays read-only.
+      # Garbage collection runs inside this service:
+      #   docker compose exec api python -m app.cli media-gc
+      - media:/var/lib/teamhub/media
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    networks: [internal, frontend]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # Local only: terminate TLS (and rate limit /v1/auth) in your reverse proxy. Set its request
+    # body limit to 1m by default and ~11m for /v1/uploads and /v1/voice.
+    ports:
+      - "127.0.0.1:${TEAMHUB_API_PORT:-8000}:8000"
+
+  # Flutter web client, static files only. Put the `flutter build web` output in
+  # infra/web/ (git-ignored).
+  web:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    volumes:
+      - ./web:/usr/share/nginx/html:ro
+      - ./nginx-web.conf:/etc/nginx/conf.d/default.conf:ro
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+      - /tmp
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    networks: [frontend]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    ports:
+      - "127.0.0.1:${TEAMHUB_WEB_PORT:-8080}:80"
+
+  stt-worker:
+    build:
+      context: ../stt-worker
+    image: teamhub-stt-worker:local
+    restart: unless-stopped
+    environment:
+      TEAMHUB_STT_API_BASE_URL: http://api:8000
+      TEAMHUB_STT_WORKER_TOKEN_FILE: /run/secrets/stt_worker_token
+      # Remote STT host (ADR-0003); set in infra/.env.
+      TEAMHUB_STT_SSH_HOST: ${TEAMHUB_STT_SSH_HOST:-}
+      TEAMHUB_STT_SSH_PORT: ${TEAMHUB_STT_SSH_PORT:-22}
+      TEAMHUB_STT_SSH_USER: ${TEAMHUB_STT_SSH_USER:-transcribe}
+      TEAMHUB_STT_SSH_KEY: /run/secrets/stt_ssh_key
+      TEAMHUB_STT_KNOWN_HOSTS: /run/secrets/stt_known_hosts
+      TEAMHUB_STT_LANG: fa
+      # Local fallback engine (faster-whisper on this host) used when the remote host is unreachable.
+      # Disabled with one startup warning until the model is fetched (stt-fetch-model below).
+      TEAMHUB_STT_LOCAL_MODEL_DIR: /models/large-v3-turbo
+      TEAMHUB_STT_LOCAL_THREADS: "2"
+      TEAMHUB_STT_REMOTE_COOLDOWN_SECONDS: "300"
+    secrets:
+      - stt_worker_token
+      - stt_ssh_key
+      - stt_known_hosts
+    volumes:
+      - stt-models:/models:ro
+    depends_on:
+      - api
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # One job at a time; large-v3-turbo int8 needs ~2 GB while a local job runs.
+    cpus: "2"
+    mem_limit: 3g
+    # `internal` is a plain bridge network (not `internal: true`), so it already has
+    # outbound access to the STT host; no extra egress network is needed.
+    networks: [internal]
+
+  # One-shot: downloads the large-v3-turbo CTranslate2 weights into the stt-models volume.
+  #   docker compose --profile ops run --rm stt-fetch-model
+  stt-fetch-model:
+    image: teamhub-stt-worker:local
+    profiles: [ops]
+    # Root only so it can populate the fresh named volume; no capabilities, read-only rootfs.
+    user: "0:0"
+    command: ["python", "-m", "teamhub_stt.fetch_model", "--dest", "/models/large-v3-turbo"]
+    environment:
+      HF_HOME: /tmp/hf
+    volumes:
+      - stt-models:/models
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    networks: [internal]
+
+  migrate:
+    image: teamhub-api:local
+    profiles: [ops]
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      TEAMHUB_ENV: production
+      TEAMHUB_DATABASE_URL_FILE: /run/secrets/database_url
+      TEAMHUB_JWT_SIGNING_KEY_FILE: /run/secrets/jwt_signing_key
+      TEAMHUB_MASTER_KEY_FILE: /run/secrets/master_key
+    secrets:
+      - database_url
+      - jwt_signing_key
+      - master_key
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    networks: [internal]
+
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      PGUSER: teamhub
+      PGDATABASE: teamhub
+      PGPASSFILE: /tmp/.pgpass
+      KEEP: "14"
+    secrets:
+      - postgres_password
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 128m
+    networks: [internal]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        umask 077
+        printf 'postgres:5432:teamhub:teamhub:%s\n' "$$(cat /run/secrets/postgres_password)" > "$$PGPASSFILE"
+        while true; do
+          f="/backups/teamhub-$$(date +%Y%m%d-%H%M%S).sql.gz"
+          if pg_dump --no-owner | gzip > "$$f.tmp"; then
+            mv "$$f.tmp" "$$f"
+            echo "backup ok: $$f"
+          else
+            rm -f "$$f.tmp"
+            echo "backup FAILED" >&2
+          fi
+          ls -1t /backups/teamhub-*.sql.gz 2>/dev/null | tail -n +$$((KEEP + 1)) | xargs -r rm -f
+          sleep 86400
+        done
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  database_url:
+    file: ./secrets/database_url
+  jwt_signing_key:
+    file: ./secrets/jwt_signing_key
+  master_key:
+    file: ./secrets/master_key
+  resend_api_key:
+    file: ./secrets/resend_api_key
+  vapid_private_key:
+    file: ./secrets/vapid_private_key
+  vapid_public_key:
+    file: ./secrets/vapid_public_key
+  finnotech_client_id:
+    file: ./secrets/finnotech_client_id
+  finnotech_client_secret:
+    file: ./secrets/finnotech_client_secret
+  finnotech_nid:
+    file: ./secrets/finnotech_nid
+  stt_worker_token:
+    file: ./secrets/stt_worker_token
+  stt_ssh_key:
+    file: ./secrets/stt_ssh_key
+  stt_known_hosts:
+    file: ./secrets/stt_known_hosts
+
+networks:
+  internal:
+  frontend:
+
+volumes:
+  pgdata:
+  media:
+  stt-models:

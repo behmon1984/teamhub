@@ -1,0 +1,17 @@
+TeamHub
+Copyright 2026 Behrang MontazerZohour, trading as Tarava Online
+
+Licensed under the Elastic License 2.0 (see LICENSE).
+
+Trademarks
+
+The TeamHub and Tarava names and logos (including the TeamHub icons) are not licensed under the
+Elastic License 2.0. Forks must use a different name and logo.
+
+Third-party software
+
+Dependencies are listed in backend/pyproject.toml and stt-worker/pyproject.toml (exact versions
+in the matching uv.lock files), and container images in infra/compose.yml and the Dockerfiles.
+Each dependency keeps its own licence. The optional local speech-to-text engine in the worker
+image would bundle codecs under the GPL (x264 and x265) through PyAV, so this project does not
+distribute prebuilt worker images; it distributes source only.

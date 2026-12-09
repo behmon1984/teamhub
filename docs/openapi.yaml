@@ -1,0 +1,5279 @@
+openapi: 3.1.0
+info:
+  title: TeamHub API
+  version: 1.1.0
+  description: 'TeamHub v1 contract: spaces, projects, messaging, Plane sync, voice and MCP. API-first;
+    this file is the contract for the Flutter client.
+
+
+    ## Conventions
+
+    - Base path `/v1`, except `/healthz`, `/readyz`, `/webhooks/plane/{space_id}`, `/ws`, `/mcp`.
+
+    - IDs are UUID strings; timestamps RFC 3339 UTC; text is UTF-8 and may be Persian; phones match `^09\d{9}$`.
+
+    - Errors: every 4xx/5xx is `application/problem+json` (`Problem`, RFC 9457) with a stable `code` (see
+    `ErrorCode`) and `request_id`.
+
+    - Lists are cursor paginated: `?cursor=&limit=` (limit <= 100, default 30) -> `{items, next_cursor}`.
+
+    - Dates in the API are Gregorian; Jalali is a client concern.
+
+
+    ## Auth
+
+    Access token: JWT, 15 min, `Authorization: Bearer`. Refresh token: opaque, 30 days, **rotating and
+    one-time use**; reuse of a consumed token revokes the entire session family (`refresh_reused`). Login
+    is by one-time code, invite-only: by email (default) or SMS, as configured on the server (`GET
+    /v1/auth/methods`). Emails are compared case-insensitively and stored lower-cased.
+
+
+    ## Tenancy (hard rule)
+
+    A resource in a space the caller is **not a member of** returns **404 `not_found`, never 403**. `403
+    forbidden_role` is returned only to a member whose role (`admin`/`member`/`viewer`) is insufficient.
+    Hidden projects are invisible (404) to space members not on them. Space/project/invitation management
+    lives under `/v1/admin` (superadmin only; any other caller gets 404 `not_found`, so the admin surface is not revealed).
+
+
+    ## Non-REST surfaces
+
+    - **WebSocket `/ws`** - see the `x-websocket` extension.
+
+    - **MCP `/mcp`** - Streamable HTTP MCP server, `Authorization: Bearer <mcp token>`; see `x-mcp`. Tokens
+    are managed under `/v1/me/mcp-tokens`.
+
+    - **Webhook** `/webhooks/plane/{space_id}`.
+
+
+    Examples use placeholder data only (09120000000-style phones).'
+  license:
+    name: Elastic License 2.0
+    identifier: Elastic-2.0
+servers:
+- url: https://teamhub.example.com
+  description: Your deployment
+- url: http://localhost:8000
+  description: Local
+security:
+- bearerAuth: []
+tags:
+- name: system
+  description: Health
+- name: auth
+  description: OTP login, tokens, profile, sessions
+- name: admin
+  description: Superadmin only
+- name: spaces
+  description: Spaces and projects for members
+- name: progress
+  description: Progress dashboards
+- name: messaging
+  description: Channels and messages
+- name: work-items
+  description: Tasks and bugs mirrored from Plane
+- name: media
+  description: Uploads and attachments
+- name: voice
+  description: Voice notes and transcripts
+- name: stt-worker
+  description: Internal STT worker API (x-internal)
+- name: notifications
+  description: In-app, email, Web Push
+- name: notes-todos
+  description: Private notes and to-dos
+- name: events
+  description: Event feed
+- name: digest
+  description: Weekly digest
+- name: mcp-tokens
+  description: MCP access tokens
+- name: webhooks
+  description: Inbound webhooks
+x-websocket:
+  path: /ws
+  description: 'Realtime channel. Optional: clients fall back to polling GET /v1/channels/{id}/messages?since=
+    and GET /v1/notifications.'
+  auth: Open wss://teamhub.example.com/ws, then send the access token as the FIRST message {"type":"auth","token":"<jwt>"}
+    within 10 s. The token is never put in the URL. Server replies {"type":"auth.ok"} or closes with code
+    4401. On token expiry the server closes with 4401; refresh and reconnect.
+  client_to_server:
+  - type: auth
+    fields:
+    - token
+  - type: subscribe
+    fields:
+    - channel_ids
+  - type: presence
+    fields:
+    - 'state: online|away'
+  - type: typing
+    fields:
+    - channel_id
+  - type: pong
+  server_to_client:
+  - message.created
+  - message.updated
+  - message.deleted
+  - read.updated
+  - presence
+  - work_item.updated
+  - notification.created
+  - voice.updated
+  envelope:
+    type: event name
+    id: uuid
+    ts: RFC 3339
+    data: REST resource payload (Message, ReadState, WorkItemBadge, Notification, VoiceNote); presence
+      = {user_id, state, last_seen_at}
+  heartbeat: 'Server sends {"type":"ping"} every 25 s; client answers {"type":"pong"}. No pong within
+    60 s: server closes. Clients reconnect with exponential backoff and resync via since= polling.'
+  tenancy: Events are delivered only for spaces/projects the user is a member of; subscribing to anything
+    else is silently ignored.
+x-mcp:
+  path: /mcp
+  transport: Streamable HTTP
+  auth: Bearer MCP token (per user, hashed at rest)
+  tools:
+  - list_projects
+  - get_progress
+  - list_messages
+  - post_message
+  - reply
+  - list_bug_reports
+  - create_task_from_message
+  - assign_task
+  - update_status
+  - weekly_digest
+  write_tools:
+  - post_message
+  - reply
+  - create_task_from_message
+  - assign_task
+  - update_status
+  notes: Write tools are annotated non-read-only. Every call is audited and appears in the events feed.
+    Same tenancy checks as REST. Messages posted through MCP are stored with `messages.via = 'mcp'`
+    (not yet exposed in the REST `Message` schema; clients can show "via Claude" once it is).
+paths:
+  /healthz:
+    get:
+      tags:
+      - system
+      operationId: getHealthz
+      summary: Liveness
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: []
+  /readyz:
+    get:
+      tags:
+      - system
+      operationId: getReadyz
+      summary: Readiness (DB reachable)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: []
+  /v1/admin/invitations/{invitation_id}:
+    delete:
+      tags:
+      - admin
+      operationId: adminRevokeInvitation
+      summary: Revoke invitation
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/InvitationId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/projects/{project_id}:
+    get:
+      tags:
+      - admin
+      operationId: adminGetProject
+      summary: Get project
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    patch:
+      tags:
+      - admin
+      operationId: adminUpdateProject
+      summary: Update project / membership / visibility
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectUpdate'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - admin
+      operationId: adminDeleteProject
+      summary: Delete project
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces:
+    get:
+      tags:
+      - admin
+      operationId: adminListSpaces
+      summary: List all spaces
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AdminSpace'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - admin
+      operationId: adminCreateSpace
+      summary: Create space
+      description: '**Required role:** superadmin.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpaceCreate'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminSpace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces/{space_id}:
+    get:
+      tags:
+      - admin
+      operationId: adminGetSpace
+      summary: Get space
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminSpace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    patch:
+      tags:
+      - admin
+      operationId: adminUpdateSpace
+      summary: Rename space
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpaceUpdate'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminSpace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - admin
+      operationId: adminDeleteSpace
+      summary: Delete space
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces/{space_id}/invitations:
+    get:
+      tags:
+      - admin
+      operationId: adminListInvitations
+      summary: List invitations
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Invitation'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - admin
+      operationId: adminCreateInvitation
+      summary: Invite by phone or email (space role + projects)
+      description: 'Send exactly one of `phone` or `email`. An invitation can be created for either method
+        whether or not it is enabled for login.
+
+
+        **Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InvitationCreate'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Invitation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces/{space_id}/members:
+    get:
+      tags:
+      - admin
+      operationId: adminListMembers
+      summary: List members
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Member'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces/{space_id}/members/{user_id}:
+    patch:
+      tags:
+      - admin
+      operationId: adminChangeMemberRole
+      summary: Change member role
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/UserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberRoleChange'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Member'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - admin
+      operationId: adminRemoveMember
+      summary: Remove member from space
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/UserId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces/{space_id}/plane-link:
+    get:
+      tags:
+      - admin
+      operationId: adminGetPlaneLink
+      summary: Plane link status
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaneLinkStatus'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - admin
+      operationId: adminCheckPlaneLink
+      summary: Re-check Plane link (status only)
+      description: 'Status/health check only; takes no body. The Plane API key is NEVER sent through the
+        API: the operator enters it via the server CLI `teamhub-admin plane-link <space>` (hidden prompt,
+        stored encrypted).
+
+
+        **Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaneLinkStatus'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces/{space_id}/plane-members:
+    get:
+      tags:
+      - admin
+      operationId: adminListPlaneMembers
+      summary: List Plane workspace members with current mapping
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaneMembersOverview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces/{space_id}/plane-members/{user_id}:
+    put:
+      tags:
+      - admin
+      operationId: adminMapPlaneMember
+      summary: Map (or unmap with null) a TeamHub member to a Plane member
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/UserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaneMemberMap'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaneMemberMapping'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/spaces/{space_id}/projects:
+    get:
+      tags:
+      - admin
+      operationId: adminListProjects
+      summary: List projects incl. hidden
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Project'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - admin
+      operationId: adminCreateProject
+      summary: Create project (with plane_project_id)
+      description: '**Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectCreate'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/admin/users/{user_id}/plane-invite:
+    post:
+      tags:
+      - admin
+      operationId: adminPlaneInvite
+      summary: Manually send a Plane workspace invitation
+      description: 'Manual only; never automatic. Requires the user''s email (supplied in the body; saved
+        to the profile if missing). Once the person accepts in Plane, the reconcile job maps them and
+        the real Plane assignee is used.
+
+
+        **Required role:** superadmin.'
+      parameters:
+      - $ref: '#/components/parameters/UserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaneInviteRequest'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaneInviteResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/attachments/{attachment_id}:
+    get:
+      tags:
+      - media
+      operationId: getAttachment
+      summary: Download attachment (auth-checked)
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/AttachmentId'
+      - name: redirect
+        in: query
+        schema:
+          type: boolean
+          default: true
+      responses:
+        '200':
+          description: Binary stream, or with `?redirect=false` a JSON signed short-lived URL.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttachmentUrl'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/auth/logout:
+    post:
+      tags:
+      - auth
+      operationId: logout
+      summary: Revoke the current session
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/auth/methods:
+    get:
+      tags:
+      - auth
+      operationId: getAuthMethods
+      summary: Enabled login methods
+      description: Public. Ordered by preference; clients offer the first one by default.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthMethods'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: []
+  /v1/auth/otp/send:
+    post:
+      tags:
+      - auth
+      operationId: sendOtp
+      summary: Send a login code by email or SMS
+      description: 'Send exactly one of `phone` or `email` (`422 validation_error` otherwise; `422 auth_method_disabled`
+        if that method is off). Always returns the same `202` whether or not the identifier is invited,
+        to avoid user enumeration; the code is only sent for invited/active users. A code is valid for
+        120 seconds by SMS and 600 seconds by email (server setting); `retry_after_seconds` is the lifetime
+        for the method used. Limits: 3 sends / 10 min per identifier plus a per-IP limit (`otp_rate_limited`).'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpSend'
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtpSendAccepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: []
+  /v1/auth/otp/verify:
+    post:
+      tags:
+      - auth
+      operationId: verifyOtp
+      summary: Verify OTP and obtain tokens
+      description: Wrong code -> `400 otp_invalid`, expired -> `400 otp_expired`. After 5 failed attempts
+        the OTP is dropped (`429 otp_attempts_exceeded`). After 10 wrong codes for one identifier within
+        an hour, across all its codes, every verify for it answers `429 otp_attempts_exceeded` until the
+        oldest of them is an hour old. Send exactly one of `phone` or `email`, as in `sendOtp`. A successful
+        verify accepts all pending invitations for both the phone and the email of the user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpVerify'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPair'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: []
+  /v1/auth/refresh:
+    post:
+      tags:
+      - auth
+      operationId: refreshTokens
+      summary: Rotate refresh token
+      description: 'Refresh tokens are one-time use. Presenting an already-used token is reuse: the whole
+        session family is revoked and `401 refresh_reused` is returned.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPair'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: []
+  /v1/channels/{channel_id}/messages:
+    get:
+      tags:
+      - messaging
+      operationId: listMessages
+      summary: List messages
+      description: 'Newest first, cursor paginated. With `since` results are ascending and include edits
+        and tombstones.
+
+
+        **Tenancy:** space-scoped. If the resource is in a space the caller is not a member of (or does
+        not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned only to
+        a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - name: since
+        in: query
+        schema:
+          type: string
+          format: date-time
+        description: Return only messages created/updated/deleted after this instant (polling fallback).
+      - name: parent_id
+        in: query
+        schema:
+          type: string
+          format: uuid
+        description: List a thread's replies.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Message'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - messaging
+      operationId: postMessage
+      summary: Post message (chat/task/bug, thread reply, attachments, voice, mentions)
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.
+
+
+        **Required role:** member or admin (viewer is read-only).'
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessageCreate'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/channels/{channel_id}/read:
+    post:
+      tags:
+      - messaging
+      operationId: markChannelRead
+      summary: Set read marker
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReadMarker'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadState'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/internal/stt/jobs/claim:
+    post:
+      tags:
+      - stt-worker
+      operationId: claimSttJob
+      summary: Worker claims the next queued job (lease)
+      description: 'Internal. Auth: `X-Worker-Token`. Returns `204` when no job is available. A lease
+        expiry returns the job to the queue (ADR-0003).'
+      responses:
+        '200':
+          description: Job claimed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SttJob'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '204':
+          description: No job available
+      security:
+      - workerToken: []
+      x-internal: true
+  /v1/internal/stt/jobs/{job_id}/result:
+    post:
+      tags:
+      - stt-worker
+      operationId: submitSttResult
+      summary: Worker submits transcript or failure
+      description: 'Internal. Auth: `X-Worker-Token`.'
+      parameters:
+      - $ref: '#/components/parameters/JobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SttResult'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+      security:
+      - workerToken: []
+      x-internal: true
+  /v1/me:
+    get:
+      tags:
+      - auth
+      operationId: getMe
+      summary: Current user
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    patch:
+      tags:
+      - auth
+      operationId: updateMe
+      summary: Update name and notification preferences
+      description: The email is a sign-in credential and is read-only here. Sending the current value
+        is a no-op; any other value (including `null` when one is set) is `422 email_change_not_allowed`
+        and nothing is changed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MePatch'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/me/mcp-tokens:
+    get:
+      tags:
+      - mcp-tokens
+      operationId: listMcpTokens
+      summary: List my MCP tokens
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/McpToken'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - mcp-tokens
+      operationId: createMcpToken
+      summary: Create MCP token (shown once)
+      description: The plaintext token appears only in this response; only a hash is stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/McpTokenCreate'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpTokenCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/me/mcp-tokens/{token_id}:
+    delete:
+      tags:
+      - mcp-tokens
+      operationId: revokeMcpToken
+      summary: Revoke MCP token
+      parameters:
+      - $ref: '#/components/parameters/TokenId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/me/sessions:
+    get:
+      tags:
+      - auth
+      operationId: listSessions
+      summary: List my device sessions
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/me/sessions/{session_id}:
+    delete:
+      tags:
+      - auth
+      operationId: revokeSession
+      summary: Revoke one of my sessions
+      parameters:
+      - $ref: '#/components/parameters/SessionId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/messages/{message_id}:
+    patch:
+      tags:
+      - messaging
+      operationId: editMessage
+      summary: Edit own message
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/MessageId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessageEdit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - messaging
+      operationId: deleteMessage
+      summary: Delete own message
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/MessageId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/messages/{message_id}/work-item:
+    post:
+      tags:
+      - work-items
+      operationId: createWorkItemFromMessage
+      summary: Convert a message to a task/bug
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.
+
+
+        **Required role:** member or admin (viewer is read-only).'
+      parameters:
+      - $ref: '#/components/parameters/MessageId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkItemFromMessage'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/notes:
+    get:
+      tags:
+      - notes-todos
+      operationId: listNotes
+      summary: My private notes
+      description: Private to the caller; never visible to other users or admins.
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Note'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - notes-todos
+      operationId: createNote
+      summary: Create note
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoteWrite'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/notes/{note_id}:
+    get:
+      tags:
+      - notes-todos
+      operationId: getNote
+      summary: Get note
+      parameters:
+      - $ref: '#/components/parameters/NoteId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    patch:
+      tags:
+      - notes-todos
+      operationId: updateNote
+      summary: Update note
+      parameters:
+      - $ref: '#/components/parameters/NoteId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoteWrite'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - notes-todos
+      operationId: deleteNote
+      summary: Delete note
+      parameters:
+      - $ref: '#/components/parameters/NoteId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/notes/{note_id}/to-work-item:
+    post:
+      tags:
+      - notes-todos
+      operationId: noteToWorkItem
+      summary: Move a note to a task/bug
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.
+
+
+        **Required role:** member or admin (viewer is read-only) of the target project''s space.'
+      parameters:
+      - $ref: '#/components/parameters/NoteId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoteToWorkItem'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/notifications:
+    get:
+      tags:
+      - notifications
+      operationId: listNotifications
+      summary: Notification centre
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - name: unread_only
+        in: query
+        schema:
+          type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Notification'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/notifications/preferences:
+    get:
+      tags:
+      - notifications
+      operationId: getNotificationPreferences
+      summary: Get notification preferences
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPrefs'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    put:
+      tags:
+      - notifications
+      operationId: setNotificationPreferences
+      summary: Set notification preferences
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotificationPrefs'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPrefs'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/notifications/read-all:
+    post:
+      tags:
+      - notifications
+      operationId: markAllNotificationsRead
+      summary: Mark all read
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/notifications/unread-count:
+    get:
+      tags:
+      - notifications
+      operationId: getNotificationUnreadCount
+      summary: Unread notification count
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationUnreadCount'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/notifications/{notification_id}/read:
+    post:
+      tags:
+      - notifications
+      operationId: markNotificationRead
+      summary: Mark one read
+      parameters:
+      - $ref: '#/components/parameters/NotificationId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/projects/{project_id}:
+    get:
+      tags:
+      - spaces
+      operationId: getProject
+      summary: Project detail
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/projects/{project_id}/bug-reports:
+    post:
+      tags:
+      - work-items
+      operationId: createBugReport
+      summary: Bug/task report form
+      description: 'Attachments (<=10 MB each, <=10 files) and voice are uploaded first via `/v1/uploads`
+        and `/v1/voice`, then referenced by id.
+
+
+        **Tenancy:** space-scoped. If the resource is in a space the caller is not a member of (or does
+        not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned only to
+        a member whose role is insufficient.
+
+
+        **Required role:** member or admin (viewer is read-only).'
+      parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BugReportCreate'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/projects/{project_id}/members:
+    get:
+      tags:
+      - spaces
+      operationId: listProjectMembers
+      summary: Project members
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Member'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/projects/{project_id}/progress:
+    get:
+      tags:
+      - progress
+      operationId: getProjectProgress
+      summary: Project progress
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectProgress'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/projects/{project_id}/work-items:
+    get:
+      tags:
+      - work-items
+      operationId: listWorkItems
+      summary: List work items
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - name: kind
+        in: query
+        schema:
+          type: string
+          enum:
+          - task
+          - bug
+      - name: state_group
+        in: query
+        schema:
+          $ref: '#/components/schemas/StateGroup'
+      - name: assignee
+        in: query
+        schema:
+          type: string
+          enum:
+          - me
+        description: '`me` filters to the caller.'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WorkItem'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/push/subscriptions:
+    post:
+      tags:
+      - notifications
+      operationId: createPushSubscription
+      summary: Register a Web Push subscription
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PushSubscription'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PushSubscriptionOut'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/push/subscriptions/{subscription_id}:
+    delete:
+      tags:
+      - notifications
+      operationId: deletePushSubscription
+      summary: Remove a Web Push subscription
+      parameters:
+      - $ref: '#/components/parameters/SubscriptionId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/push/vapid-key:
+    get:
+      tags:
+      - notifications
+      operationId: getVapidKey
+      summary: VAPID public key for Web Push
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VapidKey'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Web Push is not configured on this server (`not_found`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/spaces:
+    get:
+      tags:
+      - spaces
+      operationId: listSpaces
+      summary: My spaces
+      description: Only spaces the caller is a member of.
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Space'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/spaces/{space_id}:
+    get:
+      tags:
+      - spaces
+      operationId: getSpace
+      summary: Space detail
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Space'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/spaces/{space_id}/channels:
+    get:
+      tags:
+      - messaging
+      operationId: listChannels
+      summary: Channels of a space (general + per project) with unread counts
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Channel'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/spaces/{space_id}/digest:
+    get:
+      tags:
+      - digest
+      operationId: getDigest
+      summary: Weekly digest data
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - name: week_of
+        in: query
+        schema:
+          type: string
+          format: date
+        description: Monday of the week; defaults to the last complete week.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Digest'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/spaces/{space_id}/events:
+    get:
+      tags:
+      - events
+      operationId: listEvents
+      summary: Sync/event feed (webhook received, mcp call, bug synced...)
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - name: source
+        in: query
+        schema:
+          type: string
+          enum:
+          - plane_webhook
+          - reconcile
+          - mcp
+          - system
+          - stt
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Event'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/spaces/{space_id}/members:
+    get:
+      tags:
+      - spaces
+      operationId: listSpaceMembers
+      summary: Space members
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Member'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/spaces/{space_id}/progress:
+    get:
+      tags:
+      - progress
+      operationId: getSpaceProgress
+      summary: Space progress (all visible projects)
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpaceProgress'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/spaces/{space_id}/projects:
+    get:
+      tags:
+      - spaces
+      operationId: listSpaceProjects
+      summary: Projects visible to me (hidden ones excluded)
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Project'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/todos:
+    get:
+      tags:
+      - notes-todos
+      operationId: listTodos
+      summary: My to-dos
+      description: Dates are Gregorian in the API; Jalali conversion and display is a client concern.
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - name: week_of
+        in: query
+        schema:
+          type: string
+          format: date
+        description: Any Gregorian date; returns the week (Saturday to Friday) containing it.
+      - name: date
+        in: query
+        schema:
+          type: string
+          format: date
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Todo'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - notes-todos
+      operationId: createTodo
+      summary: Create to-do
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TodoWrite'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Todo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/todos/{todo_id}:
+    patch:
+      tags:
+      - notes-todos
+      operationId: updateTodo
+      summary: Update to-do
+      parameters:
+      - $ref: '#/components/parameters/TodoId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TodoWrite'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Todo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      tags:
+      - notes-todos
+      operationId: deleteTodo
+      summary: Delete to-do
+      parameters:
+      - $ref: '#/components/parameters/TodoId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/unread:
+    get:
+      tags:
+      - messaging
+      operationId: getUnreadCounts
+      summary: Unread counts across all my channels
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnreadCounts'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/uploads:
+    post:
+      tags:
+      - media
+      operationId: uploadAttachment
+      summary: Upload an image/video/audio file
+      description: 'Allowed types - images: jpeg, png, webp, heic; video: mp4, mov; audio: ogg, opus,
+        m4a, webm, wav. Max 10 MB. Content is sniffed, not trusted from the header. The attachment is
+        private to the uploader until referenced by a message/work item in a space. Limits per user:
+        60 uploads per hour (`429 rate_limited`) and a total storage quota of 2 GiB across attachments
+        and voice notes (`413 payload_too_large`, "storage quota exceeded"); both are configurable. An
+        upload without `space_id` needs membership of at least one space (`403 forbidden_role`).'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+              required:
+              - file
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Attachment'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/voice:
+    post:
+      tags:
+      - voice
+      operationId: uploadVoice
+      summary: Upload a voice note (transcribed asynchronously)
+      description: 'Audio <=10 MB and <=5 min (`voice_too_long`). Voice can be attached anywhere text
+        is allowed: messages, bug form, handover notes, notes, comments. Audio is stored permanently;
+        the client can always play the original. Limits per user: 20 voice notes per hour (`429
+        rate_limited`) and the shared 2 GiB storage quota (`413 payload_too_large`); an upload without
+        `space_id` needs membership of at least one space (`403 forbidden_role`).'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                context:
+                  type: string
+                  description: 'Optional hint: message, bug, handover, note, comment.'
+              required:
+              - file
+      responses:
+        '202':
+          description: Accepted; status starts as `queued`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceNote'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/voice/{voice_id}:
+    get:
+      tags:
+      - voice
+      operationId: getVoice
+      summary: Voice note status / transcript
+      description: 'Poll until `status` is `done` or `failed`, or listen for `voice.updated` on /ws.
+
+
+        **Tenancy:** space-scoped. If the resource is in a space the caller is not a member of (or does
+        not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned only to
+        a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/VoiceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceNote'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/voice/{voice_id}/retry:
+    post:
+      tags:
+      - voice
+      operationId: retryVoice
+      summary: Retry a failed voice transcription
+      description: 'Only the voice note''s author may retry, and only while `status` is `failed`
+        (otherwise `409 conflict`). At most 5 retries per voice note (then `429 rate_limited`).
+        Resets the note to `queued` with a fresh deadline (`TEAMHUB_STT_DEADLINE_SECONDS`) and a new
+        job. Anyone else (other member, other space, unknown id) gets the same `404 not_found`.'
+      parameters:
+      - $ref: '#/components/parameters/VoiceId'
+      responses:
+        '202':
+          description: Accepted; status is `queued` again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceNote'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/work-items/{work_item_id}:
+    get:
+      tags:
+      - work-items
+      operationId: getWorkItem
+      summary: Work item mirror (status, cycle, labels, checklist, relations, live status)
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/WorkItemId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    patch:
+      tags:
+      - work-items
+      operationId: updateWorkItem
+      summary: Update status/priority/assignee (+ handover note)
+      description: 'Changing `assignee_id` may carry `handover_note` text or `handover_voice_id`; it is
+        sent with the notification and logged.
+
+
+        **Tenancy:** space-scoped. If the resource is in a space the caller is not a member of (or does
+        not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned only to
+        a member whose role is insufficient.
+
+
+        **Required role:** member or admin (viewer is read-only).'
+      parameters:
+      - $ref: '#/components/parameters/WorkItemId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkItemPatch'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/work-items/{work_item_id}/comments:
+    get:
+      tags:
+      - work-items
+      operationId: listComments
+      summary: List comments
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.'
+      parameters:
+      - $ref: '#/components/parameters/WorkItemId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Comment'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                required:
+                - items
+                - next_cursor
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags:
+      - work-items
+      operationId: createComment
+      summary: Add comment (synced to Plane)
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.
+
+
+        **Required role:** member or admin (viewer is read-only).'
+      parameters:
+      - $ref: '#/components/parameters/WorkItemId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentCreate'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Comment'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/work-items/{work_item_id}/relations:
+    post:
+      tags:
+      - work-items
+      operationId: addRelation
+      summary: Add blocked_by / blocks relation
+      description: '**Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.
+
+
+        **Required role:** member or admin (viewer is read-only).'
+      parameters:
+      - $ref: '#/components/parameters/WorkItemId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RelationCreate'
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/work-items/{work_item_id}/relations/{related_id}:
+    delete:
+      tags:
+      - work-items
+      operationId: removeRelation
+      summary: Remove relation
+      description: '**Plane limit:** Plane 1.4.2 has no API to delete a relation (docs/spikes/plane-api.md), so this removes the relation in TeamHub only and records a sync warning event; the Plane-side relation stays until removed in Plane. **Tenancy:** space-scoped. If the resource is in a space the caller is not a member
+        of (or does not exist) the response is `404 not_found`, never 403. `403 forbidden_role` is returned
+        only to a member whose role is insufficient.
+
+
+        **Required role:** member or admin (viewer is read-only).'
+      parameters:
+      - $ref: '#/components/parameters/WorkItemId'
+      - $ref: '#/components/parameters/RelatedId'
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/PlaneUnavailable'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /webhooks/plane/{space_id}:
+    post:
+      tags:
+      - webhooks
+      operationId: receivePlaneWebhook
+      summary: Plane webhook receiver
+      description: Verifies the HMAC signature, persists the event and returns `200` immediately; processing
+        is asynchronous. An invalid signature or unknown space returns `404 not_found` (indistinguishable).
+      parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - name: X-Plane-Signature
+        in: header
+        required: true
+        schema:
+          type: string
+        description: HMAC-SHA256 hex of the raw body with the space's webhook secret.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaneWebhookPayload'
+      responses:
+        '200':
+          description: OK
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          description: Unexpected error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - planeSignature: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token, 15 minutes.
+    workerToken:
+      type: apiKey
+      in: header
+      name: X-Worker-Token
+      description: Shared secret of the STT worker (internal).
+    planeSignature:
+      type: apiKey
+      in: header
+      name: X-Plane-Signature
+      description: HMAC-SHA256 of the raw body, per-space secret.
+  parameters:
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+      description: Opaque cursor from a previous `next_cursor`.
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 30
+    SpaceId:
+      name: space_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: space id
+    ProjectId:
+      name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: project id
+    ChannelId:
+      name: channel_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: channel id
+    MessageId:
+      name: message_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: message id
+    WorkItemId:
+      name: work_item_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: work item id
+    AttachmentId:
+      name: attachment_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: attachment id
+    VoiceId:
+      name: voice_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: voice id
+    NoteId:
+      name: note_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: note id
+    TodoId:
+      name: todo_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: todo id
+    NotificationId:
+      name: notification_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: notification id
+    SessionId:
+      name: session_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: session id
+    UserId:
+      name: user_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: user id
+    InvitationId:
+      name: invitation_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: invitation id
+    TokenId:
+      name: token_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: token id
+    JobId:
+      name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: job id
+    RelatedId:
+      name: related_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: related id
+    SubscriptionId:
+      name: subscription_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: subscription id
+  responses:
+    BadRequest:
+      description: Validation error (`validation_error`) or malformed request.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unprocessable:
+      description: Invalid request body (`validation_error`), a login method that is not enabled (`auth_method_disabled`)
+        or an attempt to change your own email (`email_change_not_allowed`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Missing, invalid or expired credentials (`not_authenticated`, `invalid_token`, `refresh_invalid`, `refresh_reused`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Caller is a member but their role is insufficient (`forbidden_role`). Never returned
+        for non-members.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Resource does not exist OR belongs to a space the caller is not a member of (`not_found`).
+        Indistinguishable by design.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: State conflict (`conflict`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    TooLarge:
+      description: '`payload_too_large`: file over 10 MB, the per-user storage quota
+        (uploads), or (any other operation) a request body over 1 MiB.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    UnsupportedMedia:
+      description: '`unsupported_media_type`: content type not in the allow-list.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    RateLimited:
+      description: Rate limited (`otp_rate_limited`, `otp_attempts_exceeded`, `rate_limited`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Seconds.
+    PlaneUnavailable:
+      description: Plane unreachable or rejected the call (`plane_unavailable`, `plane_rejected`). Local
+        state is kept and retried.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem details. Used by every 4xx/5xx response (application/problem+json).
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          default: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        request_id:
+          type: string
+        errors:
+          type: array
+          description: Field errors for validation_error.
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+            required:
+            - field
+            - message
+            additionalProperties: false
+      required:
+      - type
+      - title
+      - status
+      - code
+      - request_id
+    ErrorCode:
+      type: string
+      description: Stable machine-readable error code; clients switch on this, never on title/detail.
+      enum:
+      - validation_error
+      - unauthenticated
+      - token_expired
+      - token_reused
+      - forbidden_role
+      - not_found
+      - conflict
+      - otp_rate_limited
+      - otp_invalid
+      - otp_expired
+      - rate_limited
+      - payload_too_large
+      - unsupported_media_type
+      - plane_unavailable
+      - plane_rejected
+      - voice_too_long
+      - stt_unavailable
+      - invitation_invalid
+      - auth_method_disabled
+      - internal_error
+      - otp_attempts_exceeded
+      - otp_provider_unavailable
+      - email_change_not_allowed
+      - not_authenticated
+      - invalid_token
+      - refresh_invalid
+      - refresh_reused
+      - invalid_worker_token
+      - bad_request
+      - empty_file
+      - method_not_allowed
+      - http_error
+      - database_unavailable
+    Phone:
+      type: string
+      pattern: ^09\d{9}$
+      example: 09120000000
+    Email:
+      type: string
+      format: email
+      maxLength: 254
+      example: user@example.com
+    AuthMethods:
+      type: object
+      properties:
+        methods:
+          type: array
+          description: Most preferred first.
+          items:
+            type: string
+            enum:
+            - email
+            - phone
+      required:
+      - methods
+      additionalProperties: false
+    Role:
+      type: string
+      enum:
+      - admin
+      - member
+      - viewer
+    Priority:
+      type: string
+      enum:
+      - urgent
+      - high
+      - medium
+      - low
+    MessageKind:
+      type: string
+      enum:
+      - chat
+      - task
+      - bug
+    StateGroup:
+      type: string
+      enum:
+      - backlog
+      - unstarted
+      - started
+      - completed
+      - cancelled
+    TokenPair:
+      type: object
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          enum:
+          - Bearer
+        expires_in:
+          type: integer
+          example: 900
+        refresh_token:
+          type: string
+          description: Opaque, one-time use, valid 30 days.
+        refresh_expires_at:
+          type: string
+          format: date-time
+        session_id:
+          type: string
+          format: uuid
+        user:
+          $ref: '#/components/schemas/Me'
+      required:
+      - access_token
+      - token_type
+      - expires_in
+      - refresh_token
+      - refresh_expires_at
+      - session_id
+      - user
+      additionalProperties: false
+    NotificationPrefs:
+      type: object
+      properties:
+        in_app:
+          type: boolean
+        email:
+          type: boolean
+        web_push:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: string
+            enum:
+            - mention
+            - assigned
+            - status_changed
+            - comment
+            - bug_reported
+            - handover
+            - digest
+            - voice_failed
+      additionalProperties: false
+    Me:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        phone:
+          anyOf:
+          - $ref: '#/components/schemas/Phone'
+          - type: 'null'
+        name:
+          type: string
+        email:
+          type:
+          - string
+          - 'null'
+          format: email
+        is_superadmin:
+          type: boolean
+        notification_prefs:
+          $ref: '#/components/schemas/NotificationPrefs'
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - phone
+      - name
+      - is_superadmin
+      additionalProperties: false
+    MePatch:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: کاربر نمونه
+        email:
+          type:
+          - string
+          - 'null'
+          description: Read-only. Only the current value is accepted (`email_change_not_allowed` otherwise).
+        notification_prefs:
+          $ref: '#/components/schemas/NotificationPrefs'
+      additionalProperties: false
+    Session:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        device_name:
+          type: string
+        user_agent:
+          type: string
+        ip:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+        current:
+          type: boolean
+      required:
+      - id
+      - created_at
+      - current
+      additionalProperties: false
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        avatar_url:
+          type:
+          - string
+          - 'null'
+      required:
+      - id
+      - name
+      additionalProperties: false
+    Space:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        my_role:
+          $ref: '#/components/schemas/Role'
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - name
+      - my_role
+      additionalProperties: false
+    AdminSpace:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        member_count:
+          type: integer
+        project_count:
+          type: integer
+        plane_linked:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - name
+      additionalProperties: false
+    SpaceCreate:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: فضای نمونه
+      required:
+      - name
+      additionalProperties: false
+    SpaceUpdate:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+      additionalProperties: false
+    Project:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        space_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type:
+          - string
+          - 'null'
+        hidden:
+          type: boolean
+        plane_project_id:
+          type:
+          - string
+          - 'null'
+          description: Present only for superadmin.
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - space_id
+      - name
+      additionalProperties: false
+    ProjectCreate:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        description:
+          type: string
+        hidden:
+          type: boolean
+          default: false
+        plane_project_id:
+          type: string
+        member_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+      required:
+      - name
+      additionalProperties: false
+    ProjectUpdate:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        hidden:
+          type: boolean
+        plane_project_id:
+          type:
+          - string
+          - 'null'
+        member_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+      additionalProperties: false
+    Member:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        phone:
+          anyOf:
+          - $ref: '#/components/schemas/Phone'
+          - type: 'null'
+          description: Only visible to space admins and superadmin.
+        email:
+          type:
+          - string
+          - 'null'
+          format: email
+          description: Only returned by the superadmin (`/v1/admin`) member operations.
+        role:
+          $ref: '#/components/schemas/Role'
+        plane_member_id:
+          type:
+          - string
+          - 'null'
+        joined_at:
+          type: string
+          format: date-time
+      required:
+      - user_id
+      - name
+      - role
+      additionalProperties: false
+    MemberRoleChange:
+      type: object
+      properties:
+        role:
+          $ref: '#/components/schemas/Role'
+      required:
+      - role
+      additionalProperties: false
+    Invitation:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        phone:
+          anyOf:
+          - $ref: '#/components/schemas/Phone'
+          - type: 'null'
+        email:
+          type:
+          - string
+          - 'null'
+          format: email
+        space_id:
+          type: string
+          format: uuid
+        role:
+          $ref: '#/components/schemas/Role'
+        project_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        status:
+          type: string
+          enum:
+          - pending
+          - accepted
+          - revoked
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - phone
+      - email
+      - space_id
+      - role
+      - status
+      additionalProperties: false
+    InvitationCreate:
+      type: object
+      description: Exactly one of `phone` or `email`.
+      properties:
+        phone:
+          $ref: '#/components/schemas/Phone'
+        email:
+          $ref: '#/components/schemas/Email'
+        role:
+          $ref: '#/components/schemas/Role'
+        project_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        name:
+          type: string
+      required:
+      - role
+      oneOf:
+      - required:
+        - phone
+      - required:
+        - email
+      additionalProperties: false
+    PlaneLinkStatus:
+      type: object
+      properties:
+        linked:
+          type: boolean
+        workspace_slug:
+          type:
+          - string
+          - 'null'
+        webhook_url:
+          type: string
+        last_reconcile_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        last_webhook_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        healthy:
+          type: boolean
+      required:
+      - linked
+      - healthy
+      description: Status only. The Plane API key and webhook secret are never accepted or returned by
+        the API; the key is entered via the server-side CLI `teamhub-admin plane-link <space>`.
+      additionalProperties: false
+    PlaneInviteRequest:
+      type: object
+      properties:
+        space_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+      required:
+      - space_id
+      - email
+      additionalProperties: false
+    PlaneInviteResult:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - invited
+          - already_member
+          - mapped
+        plane_invitation_id:
+          type:
+          - string
+          - 'null'
+      required:
+      - status
+      additionalProperties: false
+    PlaneMemberMap:
+      type: object
+      properties:
+        plane_member_id:
+          type:
+          - string
+          - 'null'
+      required:
+      - plane_member_id
+      additionalProperties: false
+    PlaneMemberMapping:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        plane_member_id:
+          type:
+          - string
+          - 'null'
+        plane_member_email:
+          type:
+          - string
+          - 'null'
+      required:
+      - user_id
+      additionalProperties: false
+    PlaneMember:
+      type: object
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        email:
+          type:
+          - string
+          - 'null'
+      required:
+      - id
+      additionalProperties: false
+    PlaneMembersOverview:
+      type: object
+      properties:
+        plane_members:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlaneMember'
+        mappings:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlaneMemberMapping'
+      required:
+      - plane_members
+      - mappings
+      additionalProperties: false
+    SyncHealth:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - ok
+          - lagging
+          - down
+        last_webhook_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        last_reconcile_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        pending_events:
+          type: integer
+      required:
+      - status
+      additionalProperties: false
+    ProgressItem:
+      type: object
+      properties:
+        work_item_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        plain_summary:
+          type: string
+          description: Plain-language summary for non-technical readers.
+        completed_at:
+          type: string
+          format: date-time
+      required:
+      - work_item_id
+      - title
+      additionalProperties: false
+    CycleProgress:
+      type: object
+      properties:
+        name:
+          type: string
+        start_date:
+          type: string
+          format: date
+        end_date:
+          type: string
+          format: date
+        done:
+          type: integer
+        total:
+          type: integer
+        percent:
+          type: number
+      required:
+      - done
+      - total
+      additionalProperties: false
+    KpiCounts:
+      type: object
+      properties:
+        open_bugs:
+          type: integer
+        open_tasks:
+          type: integer
+        done_this_week:
+          type: integer
+        overdue:
+          type: integer
+        unassigned:
+          type: integer
+      additionalProperties: false
+    ProjectProgress:
+      type: object
+      properties:
+        project_id:
+          type: string
+          format: uuid
+        done:
+          type: integer
+        total:
+          type: integer
+        percent:
+          type: number
+        new_features:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProgressItem'
+          description: Completed items with label Feature.
+        fixed_bugs:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProgressItem'
+          description: Completed items with label Bug.
+        current_cycle:
+          anyOf:
+          - $ref: '#/components/schemas/CycleProgress'
+          - type: 'null'
+        kpis:
+          $ref: '#/components/schemas/KpiCounts'
+        sync:
+          $ref: '#/components/schemas/SyncHealth'
+        generated_at:
+          type: string
+          format: date-time
+      required:
+      - project_id
+      - done
+      - total
+      - kpis
+      - sync
+      additionalProperties: false
+    SpaceProgress:
+      type: object
+      properties:
+        space_id:
+          type: string
+          format: uuid
+        projects:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectProgress'
+        kpis:
+          $ref: '#/components/schemas/KpiCounts'
+        sync:
+          $ref: '#/components/schemas/SyncHealth'
+        generated_at:
+          type: string
+          format: date-time
+      required:
+      - space_id
+      - projects
+      - kpis
+      - sync
+      additionalProperties: false
+    Channel:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        space_id:
+          type: string
+          format: uuid
+        project_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        kind:
+          type: string
+          enum:
+          - general
+          - project
+        name:
+          type: string
+        unread_count:
+          type: integer
+        last_message_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - id
+      - space_id
+      - kind
+      - name
+      - unread_count
+      additionalProperties: false
+    Mention:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        offset:
+          type: integer
+        length:
+          type: integer
+      required:
+      - user_id
+      additionalProperties: false
+    Message:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        channel_id:
+          type: string
+          format: uuid
+        parent_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        author:
+          $ref: '#/components/schemas/User'
+        kind:
+          $ref: '#/components/schemas/MessageKind'
+        body:
+          type: string
+          maxLength: 10000
+          description: UTF-8 text, Persian allowed.
+        mentions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Mention'
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Attachment'
+        voice:
+          anyOf:
+          - $ref: '#/components/schemas/VoiceNote'
+          - type: 'null'
+        work_item:
+          anyOf:
+          - $ref: '#/components/schemas/WorkItemBadge'
+          - type: 'null'
+        reply_count:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        edited_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        deleted:
+          type: boolean
+      required:
+      - id
+      - channel_id
+      - author
+      - kind
+      - body
+      - created_at
+      additionalProperties: false
+    MessageCreate:
+      type: object
+      properties:
+        kind:
+          allOf:
+          - $ref: '#/components/schemas/MessageKind'
+          default: chat
+        body:
+          type: string
+          maxLength: 10000
+        parent_id:
+          type: string
+          format: uuid
+        attachment_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 10
+        voice_id:
+          type: string
+          format: uuid
+        mentions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Mention'
+        client_id:
+          type: string
+          description: Client-generated idempotency key; a repeat returns the original message.
+      description: At least one of body, attachment_ids or voice_id is required.
+      additionalProperties: false
+    MessageEdit:
+      type: object
+      properties:
+        body:
+          type: string
+          maxLength: 10000
+        mentions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Mention'
+      required:
+      - body
+      additionalProperties: false
+    ReadMarker:
+      type: object
+      properties:
+        last_read_message_id:
+          type: string
+          format: uuid
+      required:
+      - last_read_message_id
+      additionalProperties: false
+    ReadState:
+      type: object
+      properties:
+        channel_id:
+          type: string
+          format: uuid
+        last_read_message_id:
+          type: string
+          format: uuid
+        unread_count:
+          type: integer
+      required:
+      - channel_id
+      - unread_count
+      additionalProperties: false
+    UnreadCounts:
+      type: object
+      properties:
+        total:
+          type: integer
+        channels:
+          type: array
+          items:
+            type: object
+            properties:
+              channel_id:
+                type: string
+                format: uuid
+              unread_count:
+                type: integer
+              mention_count:
+                type: integer
+            required:
+            - channel_id
+            - unread_count
+            additionalProperties: false
+      required:
+      - total
+      - channels
+      additionalProperties: false
+    WorkItemBadge:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        plane_issue_id:
+          type:
+          - string
+          - 'null'
+        sequence_id:
+          type: string
+        state_group:
+          $ref: '#/components/schemas/StateGroup'
+        state_name:
+          type: string
+        priority:
+          $ref: '#/components/schemas/Priority'
+      required:
+      - id
+      - state_group
+      additionalProperties: false
+    Checklist:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        text:
+          type: string
+        done:
+          type: boolean
+      required:
+      - id
+      - text
+      - done
+      additionalProperties: false
+    WorkItemRef:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        state_group:
+          $ref: '#/components/schemas/StateGroup'
+      required:
+      - id
+      - title
+      additionalProperties: false
+    WorkItem:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        plane_issue_id:
+          type:
+          - string
+          - 'null'
+        kind:
+          type: string
+          enum:
+          - task
+          - bug
+        title:
+          type: string
+        description:
+          type: string
+        repro_steps:
+          type:
+          - string
+          - 'null'
+        state_group:
+          $ref: '#/components/schemas/StateGroup'
+        state_name:
+          type: string
+        priority:
+          $ref: '#/components/schemas/Priority'
+        assignee:
+          anyOf:
+          - $ref: '#/components/schemas/User'
+          - type: 'null'
+          description: TeamHub-owned assignee (option A); mirrored to Plane as a per-member label unless
+            the member is mapped to a Plane member.
+        cycle:
+          anyOf:
+          - type: object
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+            required:
+            - id
+            additionalProperties: false
+          - type: 'null'
+        estimate_points:
+          type:
+          - number
+          - 'null'
+        due_date:
+          type:
+          - string
+          - 'null'
+          format: date
+        labels:
+          type: array
+          items:
+            type: string
+        checklist:
+          type: array
+          items:
+            $ref: '#/components/schemas/Checklist'
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Attachment'
+        voice:
+          anyOf:
+          - $ref: '#/components/schemas/VoiceNote'
+          - type: 'null'
+        blocked_by:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkItemRef'
+        blocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkItemRef'
+        source_message_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        created_by:
+          $ref: '#/components/schemas/User'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        synced_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        plane_url:
+          type:
+          - string
+          - 'null'
+        live_status:
+          type: string
+          enum:
+          - synced
+          - syncing
+          - stale
+          - local_only
+          - error
+      required:
+      - id
+      - project_id
+      - kind
+      - title
+      - state_group
+      - priority
+      - created_at
+      - live_status
+      additionalProperties: false
+    WorkItemFromMessage:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+          - task
+          - bug
+        title:
+          type: string
+          maxLength: 200
+        assignee_id:
+          type: string
+          format: uuid
+        priority:
+          allOf:
+          - $ref: '#/components/schemas/Priority'
+          default: medium
+        create_in_plane:
+          type: boolean
+          default: true
+        email_assignee:
+          type: boolean
+          default: false
+      required:
+      - kind
+      additionalProperties: false
+    BugReportCreate:
+      type: object
+      properties:
+        kind:
+          allOf:
+          - type: string
+            enum:
+            - task
+            - bug
+          default: bug
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+        repro_steps:
+          type: string
+        priority:
+          allOf:
+          - $ref: '#/components/schemas/Priority'
+          default: medium
+        assignee_id:
+          type: string
+          format: uuid
+        attachment_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 10
+        voice_id:
+          type: string
+          format: uuid
+        create_in_plane:
+          type: boolean
+          default: true
+        email_assignee:
+          type: boolean
+          default: false
+        blocked_by_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+      required:
+      - title
+      additionalProperties: false
+    WorkItemPatch:
+      type: object
+      properties:
+        state_group:
+          $ref: '#/components/schemas/StateGroup'
+        state_id:
+          type: string
+          description: Specific Plane state within the group.
+        priority:
+          $ref: '#/components/schemas/Priority'
+        assignee_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        handover_note:
+          type: string
+          maxLength: 5000
+          description: Only meaningful with assignee_id.
+        handover_voice_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        description:
+          type: string
+        due_date:
+          type:
+          - string
+          - 'null'
+          format: date
+      additionalProperties: false
+    Comment:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        plane_comment_id:
+          type:
+          - string
+          - 'null'
+        author:
+          $ref: '#/components/schemas/User'
+        body:
+          type: string
+        voice:
+          anyOf:
+          - $ref: '#/components/schemas/VoiceNote'
+          - type: 'null'
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Attachment'
+        created_at:
+          type: string
+          format: date-time
+        edited_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - id
+      - author
+      - body
+      - created_at
+      additionalProperties: false
+    CommentCreate:
+      type: object
+      properties:
+        body:
+          type: string
+          maxLength: 10000
+        voice_id:
+          type: string
+          format: uuid
+        attachment_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 10
+      additionalProperties: false
+    RelationCreate:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+          - blocked_by
+          - blocks
+        work_item_id:
+          type: string
+          format: uuid
+      required:
+      - type
+      - work_item_id
+      additionalProperties: false
+    Attachment:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        filename:
+          type: string
+        content_type:
+          type: string
+        size_bytes:
+          type: integer
+        kind:
+          type: string
+          enum:
+          - image
+          - video
+          - audio
+        width:
+          type:
+          - integer
+          - 'null'
+        height:
+          type:
+          - integer
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - filename
+      - content_type
+      - size_bytes
+      - kind
+      additionalProperties: false
+    AttachmentUrl:
+      type: object
+      properties:
+        url:
+          type: string
+          format: uri
+        expires_at:
+          type: string
+          format: date-time
+      required:
+      - url
+      - expires_at
+      additionalProperties: false
+    VoiceNote:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - queued
+          - processing
+          - done
+          - failed
+        transcript:
+          type:
+          - string
+          - 'null'
+        language:
+          type: string
+          default: fa
+        duration_seconds:
+          type:
+          - number
+          - 'null'
+        audio_url:
+          type: string
+          description: Auth-checked URL (same rules as attachments).
+        error:
+          type:
+          - string
+          - 'null'
+          description: 'Stable short code when status=failed, never free text: `stt_timeout` (no
+            transcript before the deadline), `stt_unavailable` (all transcription engines were down),
+            `audio_unreadable` (audio could not be decoded), `audio_too_large`, `audio_gone` (stored
+            audio missing). The client maps these to localized messages; `POST /v1/voice/{id}/retry`
+            starts over.'
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - status
+      - created_at
+      additionalProperties: false
+    Notification:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum:
+          - mention
+          - assigned
+          - status_changed
+          - comment
+          - bug_reported
+          - handover
+          - digest
+          - voice_failed
+        title:
+          type: string
+        body:
+          type: string
+        space_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        target:
+          type: object
+          properties:
+            kind:
+              type: string
+              enum:
+              - message
+              - work_item
+              - project
+              - space
+            id:
+              type: string
+              format: uuid
+          additionalProperties: false
+        read:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - type
+      - title
+      - read
+      - created_at
+      additionalProperties: false
+    NotificationUnreadCount:
+      type: object
+      properties:
+        count:
+          type: integer
+      required:
+      - count
+      additionalProperties: false
+    VapidKey:
+      type: object
+      properties:
+        public_key:
+          type: string
+      required:
+      - public_key
+      additionalProperties: false
+    PushSubscription:
+      type: object
+      properties:
+        endpoint:
+          type: string
+          format: uri
+        keys:
+          type: object
+          properties:
+            p256dh:
+              type: string
+            auth:
+              type: string
+          required:
+          - p256dh
+          - auth
+          additionalProperties: false
+        user_agent:
+          type: string
+      required:
+      - endpoint
+      - keys
+      additionalProperties: false
+    PushSubscriptionOut:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        endpoint:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - endpoint
+      additionalProperties: false
+    Note:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        body:
+          type: string
+        voice:
+          anyOf:
+          - $ref: '#/components/schemas/VoiceNote'
+          - type: 'null'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - body
+      - created_at
+      additionalProperties: false
+    NoteWrite:
+      type: object
+      properties:
+        title:
+          type: string
+        body:
+          type: string
+          maxLength: 50000
+        voice_id:
+          type: string
+          format: uuid
+      additionalProperties: false
+    NoteToWorkItem:
+      type: object
+      properties:
+        project_id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum:
+          - task
+          - bug
+        assignee_id:
+          type: string
+          format: uuid
+        priority:
+          allOf:
+          - $ref: '#/components/schemas/Priority'
+          default: medium
+        create_in_plane:
+          type: boolean
+          default: true
+      required:
+      - project_id
+      - kind
+      additionalProperties: false
+    Todo:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        text:
+          type: string
+        date:
+          type: string
+          format: date
+          description: Gregorian date. Jalali conversion/display is a client concern.
+        done:
+          type: boolean
+        voice:
+          anyOf:
+          - $ref: '#/components/schemas/VoiceNote'
+          - type: 'null'
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - text
+      - date
+      - done
+      additionalProperties: false
+    TodoWrite:
+      type: object
+      properties:
+        text:
+          type: string
+        date:
+          type: string
+          format: date
+        done:
+          type: boolean
+        voice_id:
+          type: string
+          format: uuid
+      additionalProperties: false
+    Event:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        source:
+          type: string
+          enum:
+          - plane_webhook
+          - reconcile
+          - mcp
+          - system
+          - stt
+        type:
+          type: string
+        summary:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - source
+      - type
+      - created_at
+      additionalProperties: false
+    Digest:
+      type: object
+      properties:
+        space_id:
+          type: string
+          format: uuid
+        week_of:
+          type: string
+          format: date
+          description: Monday of the week (Gregorian).
+        projects:
+          type: array
+          items:
+            type: object
+            properties:
+              project:
+                $ref: '#/components/schemas/Project'
+              progress:
+                $ref: '#/components/schemas/ProjectProgress'
+              completed:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProgressItem'
+              opened:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WorkItemRef'
+              overdue:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WorkItemRef'
+            required:
+            - project
+            - progress
+            additionalProperties: false
+        kpis:
+          $ref: '#/components/schemas/KpiCounts'
+        generated_at:
+          type: string
+          format: date-time
+      required:
+      - space_id
+      - week_of
+      - projects
+      additionalProperties: false
+    McpTokenCreate:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 80
+          example: claude-desktop
+        expires_at:
+          type: string
+          format: date-time
+      required:
+      - name
+      additionalProperties: false
+    McpToken:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        prefix:
+          type: string
+          description: First characters, for recognition.
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        expires_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - id
+      - name
+      - prefix
+      additionalProperties: false
+    McpTokenCreated:
+      allOf:
+      - $ref: '#/components/schemas/McpToken'
+      - type: object
+        properties:
+          token:
+            type: string
+            description: Plaintext token. Returned exactly once; only a hash is stored.
+        required:
+        - token
+        additionalProperties: false
+    SttJob:
+      type: object
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        voice_id:
+          type: string
+          format: uuid
+        audio_url:
+          type: string
+          description: Short-lived URL; the worker streams audio from it.
+        duration_seconds:
+          type:
+          - number
+          - 'null'
+        attempt:
+          type: integer
+        lease_expires_at:
+          type: string
+          format: date-time
+          description: Never later than `deadline_at`.
+        deadline_at:
+          type: string
+          format: date-time
+          description: Hard limit for this voice note; the worker must finish (or post a failure)
+            before it. Past it the API fails the voice with `stt_timeout`.
+      required:
+      - job_id
+      - voice_id
+      - audio_url
+      - attempt
+      - lease_expires_at
+      - deadline_at
+      additionalProperties: false
+    SttResult:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - done
+          - failed
+        transcript:
+          type: string
+        duration_seconds:
+          type: number
+        error:
+          type: string
+        retryable:
+          type: boolean
+          default: true
+      required:
+      - status
+      additionalProperties: false
+    OtpSend:
+      type: object
+      description: Exactly one of `phone` or `email`.
+      properties:
+        phone:
+          $ref: '#/components/schemas/Phone'
+        email:
+          $ref: '#/components/schemas/Email'
+      oneOf:
+      - required:
+        - phone
+      - required:
+        - email
+      additionalProperties: false
+    OtpSendAccepted:
+      type: object
+      properties:
+        retry_after_seconds:
+          type: integer
+          description: Lifetime of the code just requested (600 s for email, the provider's lifetime for
+            phone); clients must not use it as a resend countdown.
+          example: 120
+      required:
+      - retry_after_seconds
+      additionalProperties: false
+    OtpVerify:
+      type: object
+      description: Exactly one of `phone` or `email`.
+      properties:
+        phone:
+          $ref: '#/components/schemas/Phone'
+        email:
+          $ref: '#/components/schemas/Email'
+        code:
+          type: string
+          pattern: ^\d{4,8}$
+          example: '123456'
+        device_name:
+          type: string
+      required:
+      - code
+      oneOf:
+      - required:
+        - phone
+      - required:
+        - email
+      additionalProperties: false
+    RefreshRequest:
+      type: object
+      properties:
+        refresh_token:
+          type: string
+      required:
+      - refresh_token
+      additionalProperties: false
+    Health:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - ok
+          - degraded
+      required:
+      - status
+      additionalProperties: false
+    PlaneWebhookPayload:
+      type: object
+      additionalProperties: true
+      description: Opaque Plane webhook body; shape owned by Plane.
+    SessionList:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Session'
+      required:
+      - items
+      additionalProperties: false
