@@ -113,6 +113,8 @@ class Settings(BaseSettings):
     # Notifications (T11). Email is skipped (one warning) while ``email_from`` is unset.
     email_enabled: bool = True
     email_from: str | None = None  # e.g. "TeamHub <noreply@example.com>"
+    # Optional https URL of a logo for the email header (TEAMHUB_EMAIL_LOGO_URL); empty = none.
+    email_logo_url: str = ""
     resend_base_url: str = "https://api.resend.com"
     # Used for notifications and sign-in codes alike.
     email_backend: Literal["resend", "smtp"] = "resend"

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import logging
 import smtplib
 import ssl
@@ -13,7 +12,7 @@ from email.message import EmailMessage
 import httpx
 
 from app.config import Locale, Settings
-from app.i18n import is_rtl
+from app.notifications.email_template import render_notification_html
 
 log = logging.getLogger(__name__)
 _warned: set[str] = set()
@@ -36,22 +35,20 @@ class EmailResult:
     error: str | None = None
 
 
-def render(title: str, body: str, link: str | None, locale: Locale) -> tuple[str, str]:
-    """``(text, html)``; the HTML is minimal, escaped and follows the locale's direction."""
+def render(
+    title: str, body: str, link: str | None, locale: Locale, logo_url: str | None = None
+) -> tuple[str, str]:
+    """``(text, html)``; the HTML uses the shared email layout, every value escaped."""
     text_parts = [title]
     if body:
         text_parts.append(body)
     if link:
         text_parts.append(link)
     text = "\n\n".join(text_parts)
-    parts = [f"<h3>{html.escape(title)}</h3>"]
-    if body:
-        parts.append(f"<p>{html.escape(body).replace(chr(10), '<br>')}</p>")
-    if link:
-        safe = html.escape(link, quote=True)
-        parts.append(f'<p><a href="{safe}">{safe}</a></p>')
-    direction, align = ("rtl", "right") if is_rtl(locale) else ("ltr", "left")
-    return text, f'<div dir="{direction}" style="text-align:{align}">' + "".join(parts) + "</div>"
+    html_doc = render_notification_html(
+        title=title, body=body, link=link, locale=locale, logo_url=logo_url
+    )
+    return text, html_doc
 
 
 def _smtp_send(settings: Settings, host: str, message: EmailMessage, to: str) -> None:
@@ -133,7 +130,9 @@ async def send_email(
     """A notification email. Honours ``email_enabled``; sign-in codes call ``deliver``."""
     if not settings.email_enabled:
         return EmailResult("skipped", "disabled")
-    text, html_body = render(title, body, settings.public_base_url or None, settings.locale)
+    text, html_body = render(
+        title, body, settings.public_base_url or None, settings.locale, settings.email_logo_url
+    )
     return await deliver(
         settings, to=to, subject=title, text=text, html_body=html_body, transport=transport
     )

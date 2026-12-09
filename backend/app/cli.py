@@ -6,6 +6,7 @@
     plane-unlink <space-slug>
     plane-reconcile [--space <space-slug>] [--full]
     plane-mirror-backfill [--space <space-slug>] [--apply]
+    email-preview --kind otp|notification [--locale fa|en]   # HTML to stdout, sends nothing
     media-gc [--apply] [--older-than-hours N] [--orphan-voice-hours N] [--dry-run]
 
 Secrets are never accepted as arguments or printed.
@@ -31,6 +32,8 @@ from app.config import Settings, get_settings
 from app.crypto import CryptoError
 from app.media.gc import GcResult, collect_orphan_voice, collect_unlinked
 from app.models import IssueCache, Project, Space, User, WorkItem
+from app.notifications.email_template import render_otp_html
+from app.notifications.mailer import render
 from app.plane_sync.link import LinkError, link_space, space_by_slug, unlink_space
 from app.plane_sync.mirror import ensure_mirrored_work_item
 from app.plane_sync.reconcile import ReconcileResult, reconcile_all, reconcile_space
@@ -269,7 +272,19 @@ def main(argv: list[str] | None = None, *, env: PlaneEnv | None = None) -> int:
         help="also delete voice notes referenced by nothing and older than N hours (opt-in)",
     )
     g.add_argument("--dry-run", action="store_true", help="only count; overrides --apply")
+    e = sub.add_parser("email-preview", help="print a sample email as HTML to stdout (no sending)")
+    e.add_argument("--kind", choices=("otp", "notification"), required=True)
+    e.add_argument("--locale", choices=("fa", "en"), default="en")
     args = parser.parse_args(argv)
+
+    if args.cmd == "email-preview":
+        logo = get_settings().email_logo_url
+        if args.kind == "otp":
+            print(render_otp_html(code="123456", minutes=10, locale=args.locale, logo_url=logo))
+        else:
+            _, doc = render("Sample title", "Sample body.\nSecond line.", None, args.locale, logo)
+            print(doc)
+        return 0
 
     if args.cmd == "media-gc":
         apply = args.apply and not args.dry_run

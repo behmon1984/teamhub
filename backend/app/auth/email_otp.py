@@ -13,6 +13,7 @@ from app.config import Locale, Settings
 from app.i18n import t
 from app.models import OtpChallenge
 from app.notifications import mailer
+from app.notifications.email_template import render_otp_html
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +66,15 @@ class MailerEmailSender:
         locale = self._settings.locale
         text = body_for(code, self._settings.email_otp_ttl_seconds, locale)
         subject = t("email.otp.subject", locale)
-        result = await mailer.deliver(self._settings, to=email, subject=subject, text=text)
+        html_doc = render_otp_html(
+            code=code,
+            minutes=self._settings.email_otp_ttl_seconds // 60,
+            locale=locale,
+            logo_url=self._settings.email_logo_url,
+        )
+        result = await mailer.deliver(
+            self._settings, to=email, subject=subject, text=text, html_body=html_doc
+        )
         if result.status != "sent":
             log.warning(
                 "sign-in email not sent",
