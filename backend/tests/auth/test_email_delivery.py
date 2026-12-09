@@ -77,8 +77,12 @@ async def test_sign_in_code_over_smtp() -> None:
     message, to_addrs = FakeSMTP.calls[3][1]
     assert to_addrs == [TO]
     assert (message["To"], message["Subject"]) == (TO, SUBJECT)
-    assert message.get_content_type() == "text/plain"
-    content = message.get_content()
+    assert message.get_content_type() == "multipart/alternative"
+    plain = message.get_body(preferencelist=("plain",))
+    assert plain is not None and plain.get_content_type() == "text/plain"
+    content = plain.get_content()
+    html_part = message.get_body(preferencelist=("html",))
+    assert html_part is not None and "123456" in html_part.get_content()
     assert "123456" in content and "10 minutes" in content and "http" not in content
 
 
@@ -86,14 +90,16 @@ async def test_sign_in_code_over_smtp() -> None:
 async def test_email_body_states_the_configured_lifetime(ttl: int, wording: str) -> None:
     await MailerEmailSender(_smtp_settings(email_otp_ttl_seconds=ttl)).send(TO, "123456")
     message, _ = next(value for name, value in FakeSMTP.calls if name == "send")
-    assert f"expires in {wording}" in message.get_content()
+    plain = message.get_body(preferencelist=("plain",))
+    assert plain is not None and f"expires in {wording}" in plain.get_content()
 
 
 async def test_sign_in_mail_in_persian() -> None:
     await MailerEmailSender(_smtp_settings(locale="fa")).send(TO, "123456")
     message, _ = next(value for name, value in FakeSMTP.calls if name == "send")
     assert message["Subject"] == t("email.otp.subject", "fa") != SUBJECT
-    assert message.get_content() == body_for("123456", 600, "fa")
+    plain = message.get_body(preferencelist=("plain",))
+    assert plain is not None and plain.get_content() == body_for("123456", 600, "fa")
 
 
 @pytest.mark.parametrize(("locale", "direction"), [("en", "ltr"), ("fa", "rtl")])

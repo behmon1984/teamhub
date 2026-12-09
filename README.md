@@ -38,6 +38,7 @@ You need Docker with Compose, `openssl`, a TLS reverse proxy, and a way to send 
    |---|---|
    | `TEAMHUB_PUBLIC_BASE_URL` | Public URL of the API. Needed for the Plane webhook URL. |
    | `TEAMHUB_EMAIL_FROM` | Sender address. Required while email sign-in is enabled. |
+   | `TEAMHUB_EMAIL_LOGO_URL` | Optional https URL of a logo for the email header, e.g. `https://example.com/logo.png`. Empty = text wordmark only. |
    | `TEAMHUB_EMAIL_BACKEND` | `resend` (default) or `smtp`. |
    | `TEAMHUB_AUTH_METHODS` | `email` (default), `phone`, or `email,phone`. |
    | `TEAMHUB_LOCALE` | Language of notifications and email: `en` (default) or `fa`. |

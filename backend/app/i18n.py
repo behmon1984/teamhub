@@ -42,6 +42,12 @@ EN: dict[str, str] = {
         "It expires in {minutes} minutes.\n"
         "If you did not ask for it, you can ignore this email.\n"
     ),
+    "email.footer": "Sent by TeamHub",
+    "email.otp.title": "Your sign-in code",
+    "email.otp.intro": "Use this code to sign in to TeamHub.",
+    "email.otp.expiry_one": "This code is valid for {minutes} minute.",
+    "email.otp.expiry_other": "This code is valid for {minutes} minutes.",
+    "email.otp.ignore": "If you did not ask for it, you can ignore this email.",
 }
 
 _OTP_BODY_FA = (
@@ -73,6 +79,12 @@ FA: dict[str, str] = {
     "email.otp.subject": "کد ورود شما به TeamHub",
     "email.otp.body_one": _OTP_BODY_FA,
     "email.otp.body_other": _OTP_BODY_FA,
+    "email.footer": "ارسال‌شده توسط TeamHub",
+    "email.otp.title": "کد ورود شما",
+    "email.otp.intro": "برای ورود به TeamHub از این کد استفاده کنید.",
+    "email.otp.expiry_one": "این کد تا {minutes} دقیقه معتبر است.",
+    "email.otp.expiry_other": "این کد تا {minutes} دقیقه معتبر است.",
+    "email.otp.ignore": "اگر این کد را درخواست نکرده‌اید، این ایمیل را نادیده بگیرید.",
 }
 
 _RTL: frozenset[Locale] = frozenset({"fa"})
