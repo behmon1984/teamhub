@@ -180,5 +180,5 @@ async def test_timeout_kills_the_engines_child_too(tmp_path: Path) -> None:
 def _running(pid: int) -> bool:
     try:
         return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
