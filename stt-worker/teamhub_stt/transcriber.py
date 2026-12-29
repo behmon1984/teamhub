@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -186,6 +187,7 @@ async def run_protocol(
 
 
 async def _kill(proc: asyncio.subprocess.Process) -> None:
+    # The whole group (start_new_session above): the local engine has a child, tinyasr-cli.
     with contextlib.suppress(ProcessLookupError):
-        proc.kill()
+        os.killpg(proc.pid, signal.SIGKILL)
     await asyncio.shield(proc.wait())

@@ -20,11 +20,10 @@ dev = [
     "types-pyyaml>=6.0.12.20261113",
 ]
 
-# Optional: the local fallback engine and its model downloader. The base install and the
-# test-suite never need it (tests inject a fake model). The container image builds with it.
+# Optional: audio decoding for the local engine. The base install and the test-suite never need
+# it (tests inject a fake engine). The container image builds with it.
 local = [
-    "faster-whisper>=1.1",
-    "huggingface-hub>=0.24",
+    "av>=14",
 ]
 
 [tool.uv]

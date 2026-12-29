@@ -1,4 +1,4 @@
-"""Engine chain: the remote host over SSH first, the local faster-whisper subprocess as fallback.
+"""Engine chain: the remote host over SSH first, the local tinyASR subprocess as fallback.
 
 Policy (ADR-0003, amended 2026-11-16): every call gets a time budget derived from the voice
 note's API-side deadline. The remote engine is tried first with a duration-scaled timeout; if it is
@@ -76,7 +76,7 @@ class LocalEngine:
 
 
 def local_model_ready(model_dir: Path | None) -> bool:
-    return model_dir is not None and (model_dir / "model.bin").is_file()
+    return model_dir is not None and (model_dir / "model.tzf").is_file()
 
 
 class EngineChain:

@@ -40,8 +40,8 @@ class Settings(BaseSettings):
     ssh_timeout_seconds: float = Field(default=20 * 60.0, gt=0)
     max_audio_bytes: int = Field(default=10 * MIB, gt=0)
 
-    # Local fallback engine (faster-whisper in a subprocess). Disabled unless the directory
-    # exists and contains model.bin (fill it with ``python -m teamhub_stt.fetch_model``).
+    # Local fallback engine (tinyASR in a subprocess). Disabled unless the directory
+    # exists and contains model.tzf (the container image has it in /opt/tinyasr).
     local_model_dir: Path | None = None
     local_threads: int = Field(default=2, ge=1, le=64)
     # After the remote host is found unreachable, skip it this long and go straight to local.
