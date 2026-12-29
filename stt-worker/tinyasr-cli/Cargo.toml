@@ -1,0 +1,16 @@
+[package]
+name = "tinyasr-cli"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Command-line front end of tinyasr: raw PCM on stdin, one JSON object on stdout"
+publish = false
+
+[dependencies]
+# Source fetched by fetch-source.sh at a pinned commit.
+tinyasr = { path = "tinyasr" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

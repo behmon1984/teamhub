@@ -204,7 +204,7 @@ def build_chain(settings: Settings) -> EngineChain:
     else:
         log.warning(
             "local engine disabled: no model (set TEAMHUB_STT_LOCAL_MODEL_DIR to a directory "
-            "with model.bin); the remote host is the only engine",
+            "with model.tzf); the remote host is the only engine",
             extra={"engine": "local", "state": "disabled"},
         )
     return EngineChain(remote, local, cooldown_seconds=settings.remote_cooldown_seconds)

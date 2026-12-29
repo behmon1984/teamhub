@@ -33,6 +33,18 @@ with a forced command.
 - If the STT host or the SSH path is down, jobs queue and nothing is lost; the events feed
   records `stt` failures.
 
+## Amendment 2026-12-29: tinyASR replaces faster-whisper
+Both engines now run [tinyASR](https://github.com/dkaraush/tinyasr) with the `persian-lombalo` model. On the
+same Persian recordings it made about a third of the word errors of `large-v3-turbo` (7.8 % against
+20.6 % on 60 FLEURS clips) and took under a second instead of about 19 s for a short clip, in under
+200 MB of memory. The protocol, deadlines and engine order below are unchanged; where the text below
+says faster-whisper, `large-v3-turbo`, the `stt-models` volume, `stt-fetch-model` or `model.bin`, this
+amendment applies:
+- The local engine decodes the audio with PyAV and pipes PCM to `tinyasr-cli`, a separate GPL-3.0
+  program built from `stt-worker/tinyasr-cli`. The worker only starts it; do not link the two.
+- The model is part of the image (`/opt/tinyasr`), pinned by checksum. There is no download step.
+- Known weak spot: English abbreviations inside Persian speech.
+
 ## Amendment 2026-11-16: redundancy, deadline and retry
 Requirement: the link to the STT host may drop, yet nothing may hang. The voice request stays
 asynchronous (202), the app keeps working, the transcript arrives via `voice.updated` /

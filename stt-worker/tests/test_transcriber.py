@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import stat
@@ -11,6 +12,7 @@ from teamhub_stt.transcriber import (
     SshTranscriber,
     TranscribeError,
     parse_reply,
+    run_protocol,
 )
 
 
@@ -159,3 +161,24 @@ async def test_remote_error_exit_1(tmp_path: Path) -> None:
         await make(tmp_path, ssh=ssh).transcribe(b"audio")
     assert ei.value.code == "decode_failed"
     assert not ei.value.retryable
+
+
+async def test_timeout_kills_the_engines_child_too(tmp_path: Path) -> None:
+    pid = tmp_path / "child"
+    script = f"sleep 30 & echo $! > {pid}; wait"
+    with pytest.raises(TranscribeError) as ei:
+        await run_protocol(["/bin/sh", "-c", script], {"PATH": "/usr/bin:/bin"}, b"", 0.5)
+    assert ei.value.code == "timeout"
+    child = int(pid.read_text())
+    for _ in range(50):
+        if not _running(child):
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail("child still running")
+
+
+def _running(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False

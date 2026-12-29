@@ -309,15 +309,15 @@ def test_local_disabled_when_model_dir_missing(
     c = build_chain(settings(local_model_dir=tmp_path / "nope"))
     assert c._local is None
     assert sum("local engine disabled" in r.getMessage() for r in caplog.records) == 1
-    # a directory without model.bin is still disabled
+    # a directory without model.tzf is still disabled
     (tmp_path / "empty").mkdir()
     assert not local_model_ready(tmp_path / "empty")
     assert build_chain(settings(local_model_dir=tmp_path / "empty"))._local is None
     assert build_chain(settings())._local is None  # not configured at all
 
 
-def test_local_enabled_when_model_bin_present(tmp_path: Path) -> None:
-    (tmp_path / "model.bin").write_bytes(b"x")
+def test_local_enabled_when_model_present(tmp_path: Path) -> None:
+    (tmp_path / "model.tzf").write_bytes(b"x")
     assert local_model_ready(tmp_path)
     c = build_chain(settings(local_model_dir=tmp_path, local_threads=3, remote_cooldown_seconds=7))
     assert isinstance(c._local, LocalEngine)
@@ -348,7 +348,7 @@ def test_local_engine_subprocess_env_has_no_secrets(monkeypatch: pytest.MonkeyPa
 
 
 async def test_local_engine_runs_protocol_through_subprocess(tmp_path: Path) -> None:
-    """End to end through run_protocol with a stand-in interpreter (no faster-whisper)."""
+    """End to end through run_protocol with a stand-in interpreter (no tinyASR)."""
     fake = tmp_path / "fake-python"
     fake.write_text(
         '#!/bin/sh\ncat >/dev/null; echo \'{"ok": true, "language": "fa", "text": "hi", '

@@ -76,9 +76,8 @@ Optional services:
 - Web client: put the `flutter build web` output in `infra/web/`, then
   `docker compose up -d web` (published on `127.0.0.1:8080`).
 - Speech-to-text: the worker needs a host reachable over SSH (`TEAMHUB_STT_SSH_HOST`, plus the
-  `stt_ssh_key` and `stt_known_hosts` secrets); a local fallback model can be downloaded with
-  `docker compose --profile ops run --rm stt-fetch-model`. The compose file sets the
-  transcription language to Persian; change `TEAMHUB_STT_LANG` there to `en` or `auto`. Start it
+  `stt_ssh_key` and `stt_known_hosts` secrets); the image also
+  contains a local fallback engine, tinyASR. The compose file sets the transcription language to Persian; change `TEAMHUB_STT_LANG` there to `en` or `auto`. Start it
   with `docker compose up -d --build stt-worker`.
 - Plane: create a space, then
   `docker compose exec api python -m app.cli plane-link <space-slug> <plane-workspace-slug>`.

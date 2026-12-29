@@ -131,17 +131,14 @@ services:
       TEAMHUB_STT_SSH_KEY: /run/secrets/stt_ssh_key
       TEAMHUB_STT_KNOWN_HOSTS: /run/secrets/stt_known_hosts
       TEAMHUB_STT_LANG: fa
-      # Local fallback engine (faster-whisper on this host) used when the remote host is unreachable.
-      # Disabled with one startup warning until the model is fetched (stt-fetch-model below).
-      TEAMHUB_STT_LOCAL_MODEL_DIR: /models/large-v3-turbo
+      # Local fallback engine (tinyASR, inside the image) used when the remote host is unreachable.
+      TEAMHUB_STT_LOCAL_MODEL_DIR: /opt/tinyasr
       TEAMHUB_STT_LOCAL_THREADS: "2"
       TEAMHUB_STT_REMOTE_COOLDOWN_SECONDS: "300"
     secrets:
       - stt_worker_token
       - stt_ssh_key
       - stt_known_hosts
-    volumes:
-      - stt-models:/models:ro
     depends_on:
       - api
     read_only: true
@@ -150,32 +147,11 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-    # One job at a time; large-v3-turbo int8 needs ~2 GB while a local job runs.
+    # One job at a time; the engine needs under 200 MB while a local job runs.
     cpus: "2"
-    mem_limit: 3g
+    mem_limit: 512m
     # `internal` is a plain bridge network (not `internal: true`), so it already has
     # outbound access to the STT host; no extra egress network is needed.
-    networks: [internal]
-
-  # One-shot: downloads the large-v3-turbo CTranslate2 weights into the stt-models volume.
-  #   docker compose --profile ops run --rm stt-fetch-model
-  stt-fetch-model:
-    image: teamhub-stt-worker:local
-    profiles: [ops]
-    # Root only so it can populate the fresh named volume; no capabilities, read-only rootfs.
-    user: "0:0"
-    command: ["python", "-m", "teamhub_stt.fetch_model", "--dest", "/models/large-v3-turbo"]
-    environment:
-      HF_HOME: /tmp/hf
-    volumes:
-      - stt-models:/models
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    mem_limit: 512m
     networks: [internal]
 
   migrate:
@@ -273,4 +249,3 @@ networks:
 volumes:
   pgdata:
   media:
-  stt-models:
